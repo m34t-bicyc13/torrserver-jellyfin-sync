@@ -1,0 +1,4 @@
+.env
+torrserver_strm/
+__pycache__/
+*.py[cod]
