@@ -1,5 +1,5 @@
 from __future__ import annotations
-import json, os, re, sys, time
+import json, os, re, signal, sys, threading, time
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
 from urllib.request import Request, urlopen
@@ -306,8 +306,12 @@ def main():
             refresh_jellyfin()
         return
 
+    stop_event = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop_event.set())
+    signal.signal(signal.SIGINT, lambda *_: stop_event.set())
+
     print(f"torrserver-sync started: {TS_API} -> {OUT_DIR} (dedup={DEDUP_MODE})", flush=True)
-    while True:
+    while not stop_event.is_set():
         try:
             changed, n_torr, n_strm = sync_once()
             if changed:
@@ -315,7 +319,7 @@ def main():
                 refresh_jellyfin()
         except Exception as e:
             print(f"Sync error: {e}", flush=True)
-        time.sleep(INTERVAL)
+        stop_event.wait(INTERVAL)
 
 
 if __name__ == "__main__":

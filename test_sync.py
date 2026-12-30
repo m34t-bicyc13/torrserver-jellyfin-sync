@@ -1,4 +1,5 @@
 import json
+import signal
 import tempfile
 import unittest
 from pathlib import Path
@@ -95,6 +96,28 @@ class DeduplicationTest(unittest.TestCase):
                 self.assertEqual(strms[0].name, "Dune.new.strm")
                 self.assertIn({"action": "rem", "hash": "old111"}, calls)
                 self.assertNotIn({"action": "rem", "hash": "new222"}, calls)
+
+    def test_main_exits_cleanly_on_sigterm(self):
+        handlers = {}
+
+        def fake_signal(sig, handler):
+            handlers[sig] = handler
+
+        def fake_sync():
+            handlers[signal.SIGTERM](signal.SIGTERM, None)
+            return False, 0, 0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                mock.patch.object(sync, "OUT_DIR", Path(tmp)),
+                mock.patch.object(sync, "INTERVAL", 60),
+                mock.patch.object(sync, "sync_once", side_effect=fake_sync),
+                mock.patch.object(sync.signal, "signal", side_effect=fake_signal),
+                mock.patch.object(sync.sys, "argv", ["torrserver_sync.py"]),
+            ):
+                sync.main()
+        self.assertIn(signal.SIGTERM, handlers)
+        self.assertIn(signal.SIGINT, handlers)
 
 
 if __name__ == "__main__":
