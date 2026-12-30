@@ -7,6 +7,7 @@
 - Раз в `POLL_INTERVAL` секунд опрашивает API TorrServer.
 - Раскладывает видеофайлы в `torrserver_strm/movies/` и `torrserver_strm/shows/`.
 - Автоматически формирует названия папок с годом и `[tmdbid-…]` (если метаданные есть в TorrServer, например из Lampa/NUM) и раскладывает одиночные сезоны по `Season XX`.
+- Автоматически убирает дубли, если вы перебирали несколько раздач одного фильма или сезона (оставляет самую свежую и по умолчанию удаляет старую раздачу в TorrServer; управляется через `DEDUP_MODE`).
 - Удаляет `.strm` и пустые папки, когда торрент удалён из TorrServer.
 - При изменениях запускает обновление библиотеки в Jellyfin (`/Library/Refresh`).
 
@@ -57,6 +58,7 @@
 | `JELLYFIN_API_KEY` | *(пусто)* | API-ключ Jellyfin для `/Library/Refresh` (опционально) |
 | `OUT_DIR` | `/torrserver` | Каталог, куда сохраняются `movies/` и `shows/` |
 | `POLL_INTERVAL` | `15` | Интервал опроса TorrServer (сек.) |
+| `DEDUP_MODE` | `torrserver` | Дедупликация повторных раздач: `torrserver` (удаляет старые дубли и в TorrServer, и в `.strm`), `strm` (только в Jellyfin), `off` (выкл.) |
 
 ## Полезное
 

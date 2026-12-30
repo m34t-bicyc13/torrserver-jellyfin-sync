@@ -11,6 +11,7 @@ JF_KEY = os.environ.get("JELLYFIN_API_KEY", "").strip()
 OUT_DIR = Path(os.environ.get("OUT_DIR", "/torrserver"))
 CACHE_FILE = OUT_DIR / ".torrserver_cache.json"
 INTERVAL = int(os.environ.get("POLL_INTERVAL", "15"))
+DEDUP_MODE = os.environ.get("DEDUP_MODE", "torrserver").strip().lower()
 
 VIDEO_EXT = {".mkv", ".mp4", ".avi", ".ts", ".m2ts", ".mov", ".webm", ".m4v", ".mpg", ".mpeg"}
 
@@ -19,6 +20,10 @@ def clean(name: str) -> str:
     s = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', " ", name).strip(" .")
     s = re.sub(r"\s+", " ", s)
     return s[:160] or "untitled"
+
+
+def norm_text(s: str) -> str:
+    return re.sub(r"[\W_]+", " ", s.lower()).strip()
 
 
 def ts_post(payload: dict, timeout: int = 10):
@@ -95,14 +100,60 @@ def build_folder_name(t: dict, data_obj: dict) -> str:
     return name
 
 
-def detect_single_season(title: str) -> int | None:
-    if re.search(r"(?i)\d+\s*[-–]\s*\d+\s*сезон|сезон\w*\s*\d+\s*[-–]\s*\d+", title):
-        return None
-    m = re.search(r"(?i)(?:сезон[:\s]+(\d{1,2})\b|\b(\d{1,2})\s*сезон\b)", title)
-    if not m:
-        return None
-    num = int(m.group(1) or m.group(2))
-    return num if 0 < num <= 50 else None
+def detect_season_range(title: str) -> tuple[int, int] | None:
+    m = re.search(
+        r"(?i)(?:(\d{1,2})\s*[-–]\s*(\d{1,2})\s*сезон|сезон\w*\s*(\d{1,2})\s*[-–]\s*(\d{1,2})"
+        r"|seasons?\s*(\d{1,2})\s*[-–]\s*(\d{1,2})|\bS(\d{1,2})\s*[-–]\s*S?(\d{1,2})\b)",
+        title,
+    )
+    if m:
+        nums = [int(g) for g in m.groups() if g is not None]
+        if len(nums) == 2 and 0 < nums[0] <= nums[1] <= 50:
+            return (nums[0], nums[1])
+    m = re.search(
+        r"(?i)(?:сезон[:\s]+(\d{1,2})\b|\b(\d{1,2})\s*сезон\b|\bseason[:\s]+(\d{1,2})\b|\bS(\d{1,2})\b(?!E\d))",
+        title,
+    )
+    if m:
+        num = next(int(g) for g in m.groups() if g is not None)
+        if 0 < num <= 50:
+            return (num, num)
+    return None
+
+
+def media_identity(t: dict, data_obj: dict, is_show: bool, infohash: str) -> tuple[str, str]:
+    movie = data_obj.get("movie") if isinstance(data_obj.get("movie"), dict) else None
+    if movie and movie.get("id"):
+        return ("tmdb", str(movie["id"]))
+    raw_title = re.sub(r"^\s*\[[^\]]+\]\s*", "", t.get("title") or "").strip()
+    year_m = re.search(r"\b(19\d{2}|20\d{2})\b", raw_title)
+    short = re.split(r"\s*/\s*|\s*[\(\[]", raw_title, maxsplit=1)[0].strip() or raw_title
+    base = norm_text(short)
+    if not base:
+        return ("hash", infohash)
+    year = "" if is_show else (year_m.group(1) if year_m else "")
+    return ("name", f"{base}|{year}")
+
+
+def deduplicate_entries(entries: list[dict]) -> tuple[list[dict], list[dict]]:
+    # Оставляем самые свежие раздачи по timestamp; для сериалов учитываем диапазон сезонов
+    ordered = sorted(entries, key=lambda e: (e["ts"], -e["idx"]), reverse=True)
+    kept: list[dict] = []
+    dropped: list[dict] = []
+    for item in ordered:
+        is_dup = False
+        for k in kept:
+            if k["bucket"] != item["bucket"] or k["ident"] != item["ident"]:
+                continue
+            if item["bucket"] == "movies":
+                is_dup = True
+                break
+            kr, ir = k["srange"], item["srange"]
+            if kr == ir or (kr is not None and ir is not None and kr[0] <= ir[0] and kr[1] >= ir[1]):
+                is_dup = True
+                break
+        (dropped if is_dup else kept).append(item)
+    return kept, dropped
 
 
 def load_cache() -> dict:
@@ -132,9 +183,9 @@ def sync_once() -> tuple[bool, int, int]:
     cache_dirty = False
     now = time.time()
     active_hashes = set()
-    expected: dict[Path, str] = {}
+    entries: list[dict] = []
 
-    for t in torrents:
+    for idx, t in enumerate(torrents):
         h = (t.get("hash") or "").strip().lower()
         if not h:
             continue
@@ -165,10 +216,41 @@ def sync_once() -> tuple[bool, int, int]:
         cat = (t.get("category") or "").lower()
         is_show = cat in {"tv", "multtv", "series"} or len(vfiles) > 1
         bucket = "shows" if is_show else "movies"
-        folder = build_folder_name(t, data_obj)
-        season_hint = detect_single_season(t.get("title") or "") if is_show else None
+        title = t.get("title") or ""
+        entries.append(
+            {
+                "idx": idx,
+                "hash": h,
+                "ts": int(t.get("timestamp") or 0),
+                "title": title,
+                "is_show": is_show,
+                "bucket": bucket,
+                "folder": build_folder_name(t, data_obj),
+                "ident": media_identity(t, data_obj, is_show, h),
+                "srange": detect_season_range(title) if is_show else None,
+                "vfiles": vfiles,
+            }
+        )
 
-        for fid, raw_path in vfiles:
+    if DEDUP_MODE in {"strm", "torrserver"}:
+        entries, dropped = deduplicate_entries(entries)
+        if DEDUP_MODE == "torrserver" and dropped:
+            for d in dropped:
+                try:
+                    ts_post({"action": "rem", "hash": d["hash"]}, timeout=10)
+                    active_hashes.discard(d["hash"])
+                    print(f"Removed duplicate from TorrServer: {d['hash'][:8]} ({d['title'][:55]})", flush=True)
+                except Exception as e:
+                    print(f"Failed to remove duplicate {d['hash'][:8]}: {e}", flush=True)
+
+    expected: dict[Path, str] = {}
+    for e in entries:
+        h = e["hash"]
+        is_show = e["is_show"]
+        srange = e["srange"]
+        season_hint = srange[0] if srange and srange[0] == srange[1] else None
+
+        for fid, raw_path in e["vfiles"]:
             parts = [clean(p) for p in Path(raw_path).parts if p not in ("", ".", "..", "/")]
             if not parts:
                 continue
@@ -178,7 +260,7 @@ def sync_once() -> tuple[bool, int, int]:
             if is_show and season_hint and not rel_subdirs and not re.search(r"(?i)\bS\d{1,2}E\d{1,3}\b", stem):
                 rel_subdirs = [f"Season {season_hint:02d}"]
             # Добавляем префикс хеша при коллизии нескольких раздач одного фильма/серии
-            dst = OUT_DIR / bucket / folder / Path(*rel_subdirs) / f"{stem}.strm"
+            dst = OUT_DIR / e["bucket"] / e["folder"] / Path(*rel_subdirs) / f"{stem}.strm"
             if dst in expected:
                 dst = dst.with_name(f"{stem} [{h[:6]}].strm")
             url = f"{TS_PUBLIC}/stream/{quote(orig_name)}?link={h}&index={fid}&play"
@@ -224,7 +306,7 @@ def main():
             refresh_jellyfin()
         return
 
-    print(f"torrserver-sync started: {TS_API} -> {OUT_DIR}", flush=True)
+    print(f"torrserver-sync started: {TS_API} -> {OUT_DIR} (dedup={DEDUP_MODE})", flush=True)
     while True:
         try:
             changed, n_torr, n_strm = sync_once()
